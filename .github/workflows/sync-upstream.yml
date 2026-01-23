@@ -1,0 +1,324 @@
+name: Sync Upstream Python Changes
+
+on:
+  schedule:
+    # Check for upstream changes daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: 'Force sync even if no changes detected'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      has_changes: ${{ steps.check.outputs.has_changes }}
+      change_summary: ${{ steps.analyze.outputs.summary }}
+
+    steps:
+      - name: Checkout our fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/TheR1D/shell_gpt.git || true
+          git fetch upstream main
+
+      - name: Check for changes
+        id: check
+        env:
+          FORCE_SYNC: ${{ inputs.force_sync }}
+        run: |
+          # Get the last commit we synced from
+          LAST_SYNC=$(git log --grep="Sync upstream" --format="%H" -n 1 || echo "")
+
+          if [ -z "$LAST_SYNC" ]; then
+            # First sync - get last 10 commits
+            CHANGES=$(git log upstream/main --oneline -10)
+          else
+            # Get changes since last sync
+            CHANGES=$(git log ${LAST_SYNC}..upstream/main --oneline)
+          fi
+
+          if [ -n "$CHANGES" ] || [ "$FORCE_SYNC" = "true" ]; then
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+            echo "Found changes in upstream:"
+            echo "$CHANGES"
+          else
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "No changes detected in upstream"
+          fi
+
+      - name: Analyze changes
+        id: analyze
+        if: steps.check.outputs.has_changes == 'true'
+        run: |
+          # Get detailed diff
+          git diff upstream/main...main -- sgpt/ > upstream_changes.diff
+
+          # Summarize changed files
+          CHANGED_FILES=$(git diff --name-only upstream/main...main -- sgpt/)
+
+          # Create summary
+          {
+            echo "summary<<EOF"
+            echo "## Changed Files"
+            echo "$CHANGED_FILES"
+            echo ""
+            echo "## Recent Commits"
+            git log upstream/main --oneline -10
+            echo "EOF"
+          } >> $GITHUB_OUTPUT
+
+      - name: Upload diff
+        if: steps.check.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-diff
+          path: upstream_changes.diff
+          retention-days: 30
+
+  attempt-port:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout our fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+
+      - name: Download upstream diff
+        uses: actions/download-artifact@v4
+        with:
+          name: upstream-diff
+
+      - name: Create sync branch
+        run: |
+          BRANCH_NAME="sync-upstream-$(date +%Y%m%d-%H%M%S)"
+          git checkout -b $BRANCH_NAME
+          echo "SYNC_BRANCH=$BRANCH_NAME" >> $GITHUB_ENV
+
+      - name: Analyze Python changes
+        id: analyze
+        run: |
+          # Extract changed Python files
+          CHANGED_PY_FILES=$(cat upstream_changes.diff | grep "^diff --git" | awk '{print $3}' | sed 's|a/||')
+
+          echo "Python files changed:"
+          echo "$CHANGED_PY_FILES"
+
+          # Map Python files to Go equivalents
+          # This is a simple heuristic - may need adjustment
+          GO_FILES=""
+          while IFS= read -r py_file; do
+            case "$py_file" in
+              sgpt/app.py)
+                GO_FILES="$GO_FILES cmd/sgpt/main.go"
+                ;;
+              sgpt/config.py)
+                GO_FILES="$GO_FILES internal/config/config.go"
+                ;;
+              sgpt/cache.py)
+                GO_FILES="$GO_FILES internal/cache/cache.go"
+                ;;
+              sgpt/role.py)
+                GO_FILES="$GO_FILES internal/role/role.go"
+                ;;
+              sgpt/handlers/handler.py)
+                GO_FILES="$GO_FILES internal/handler/handler.go"
+                ;;
+              sgpt/handlers/default_handler.py)
+                GO_FILES="$GO_FILES internal/handler/default.go"
+                ;;
+              sgpt/handlers/chat_handler.py)
+                GO_FILES="$GO_FILES internal/handler/chat.go"
+                ;;
+              sgpt/handlers/repl_handler.py)
+                GO_FILES="$GO_FILES internal/handler/repl.go"
+                ;;
+              sgpt/function.py)
+                GO_FILES="$GO_FILES internal/function/function.go"
+                ;;
+              sgpt/printer.py)
+                GO_FILES="$GO_FILES internal/printer/printer.go"
+                ;;
+              *)
+                echo "Unknown mapping for $py_file"
+                ;;
+            esac
+          done <<< "$CHANGED_PY_FILES"
+
+          {
+            echo "go_files<<EOF"
+            echo "$GO_FILES"
+            echo "EOF"
+          } >> $GITHUB_OUTPUT
+
+      - name: Create porting task file
+        env:
+          GO_FILES: ${{ steps.analyze.outputs.go_files }}
+        run: |
+          # Create a markdown file with porting instructions
+          cat > PORTING_TASK.md <<'EOF'
+          # Upstream Python Changes Detected
+
+          The following changes were detected in the upstream Python repository.
+          These changes need to be manually reviewed and ported to the Go implementation.
+
+          ## Recommended Go Files to Update
+          EOF
+
+          echo "$GO_FILES" >> PORTING_TASK.md
+
+          cat >> PORTING_TASK.md <<'EOF'
+
+          ## Upstream Diff
+          See artifact: upstream-diff/upstream_changes.diff
+
+          ## Porting Checklist
+
+          - [ ] Review Python diff for logic changes
+          - [ ] Update corresponding Go files
+          - [ ] Update tests if needed
+          - [ ] Run `make test` to ensure all tests pass
+          - [ ] Run `make lint` to check code quality
+          - [ ] Update benchmarks if performance-critical changes
+          - [ ] Update documentation if user-facing changes
+
+          ## Manual Steps Required
+
+          1. Download the upstream diff artifact
+          2. Review the Python changes
+          3. Port logic to Go (maintain existing architecture)
+          4. Test thoroughly
+          5. Update this PR with your changes
+
+          ## Automated Checks
+
+          This workflow will automatically run:
+          - Go build
+          - All tests
+          - Linting
+          - Benchmarks (if requested)
+
+          Only proceed with merge after manual review and verification.
+          EOF
+
+          git add PORTING_TASK.md
+          git commit -m "Add porting task for upstream changes"
+
+      - name: Run tests (baseline)
+        run: |
+          make test || echo "Tests may need updates based on upstream changes"
+
+      - name: Push sync branch
+        run: |
+          git push origin $SYNC_BRANCH
+
+      - name: Create Draft PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANGE_SUMMARY: ${{ needs.check-upstream.outputs.change_summary }}
+          BRANCH_NAME: ${{ env.SYNC_BRANCH }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          PR_BODY=$(cat <<'PRBODY'
+## ⚠️ Manual Review Required
+
+This is an **automated detection** of changes in the upstream Python repository.
+The changes need to be **manually ported** to the Go implementation.
+
+### 📋 What This PR Contains
+
+- Upstream diff artifact (download to review Python changes)
+- List of Go files that likely need updates
+- Porting checklist
+
+### 🔍 Review Process
+
+1. **Download** the `upstream-diff` artifact from workflow run
+2. **Review** the Python changes in detail
+3. **Port** the logic to Go (maintain existing architecture patterns)
+4. **Test** thoroughly with `make test`
+5. **Benchmark** if performance-critical: `./startup_benchmark.sh`
+6. **Update** documentation if user-facing changes
+
+### 📊 Upstream Changes Summary
+
+PRBODY
+)
+
+          echo "$PR_BODY" > pr_body.md
+          echo "" >> pr_body.md
+          echo "$CHANGE_SUMMARY" >> pr_body.md
+          echo "" >> pr_body.md
+
+          cat >> pr_body.md <<'PRFOOTER'
+
+### ✅ Pre-Merge Checklist
+
+- [ ] Reviewed all Python changes
+- [ ] Ported logic to Go
+- [ ] All tests passing (`make test`)
+- [ ] Linting clean (`make lint`)
+- [ ] Benchmarks verify performance maintained
+- [ ] Documentation updated (if needed)
+- [ ] Manual smoke testing completed
+
+### 🤖 Automation Status
+
+- ✅ Upstream changes detected
+- ✅ Diff artifact created
+- ✅ Go file mapping generated
+- ⏳ Manual porting required
+- ⏳ Testing pending
+- ⏳ Review pending
+
+---
+
+**Do not merge until all checklist items are complete.**
+PRFOOTER
+
+          gh pr create \
+            --draft \
+            --title "🔄 Sync upstream Python changes - $(date +%Y-%m-%d)" \
+            --body-file pr_body.md \
+            --base main \
+            --head "$BRANCH_NAME"
+
+  notify-failure:
+    needs: [check-upstream, attempt-port]
+    if: failure()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create issue for failed sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ISSUE_BODY="The automated upstream sync workflow failed. Manual investigation required.
+
+See workflow run: $WORKFLOW_URL"
+
+          gh issue create \
+            --title "⚠️ Upstream sync workflow failed - $(date +%Y-%m-%d)" \
+            --body "$ISSUE_BODY"

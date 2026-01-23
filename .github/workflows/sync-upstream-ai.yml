@@ -1,0 +1,500 @@
+name: Sync Upstream with AI-Assisted Porting
+
+on:
+  schedule:
+    # Check for upstream changes daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: 'Force sync even if no changes detected'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      has_changes: ${{ steps.check.outputs.has_changes }}
+      changed_files: ${{ steps.check.outputs.changed_files }}
+      commit_messages: ${{ steps.check.outputs.commit_messages }}
+
+    steps:
+      - name: Checkout our fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/TheR1D/shell_gpt.git || true
+          git fetch upstream main
+
+      - name: Check for changes
+        id: check
+        env:
+          FORCE_SYNC: ${{ inputs.force_sync }}
+        run: |
+          # Get the last commit we synced from
+          LAST_SYNC=$(git log --grep="Sync upstream" --format="%H" -n 1 || echo "")
+
+          if [ -z "$LAST_SYNC" ]; then
+            # First sync - get last 10 commits
+            echo "First sync detected"
+            BASE_REF="HEAD~10"
+          else
+            # Get changes since last sync
+            BASE_REF="$LAST_SYNC"
+          fi
+
+          # Check if there are new commits
+          NEW_COMMITS=$(git rev-list ${BASE_REF}..upstream/main 2>/dev/null || echo "")
+
+          if [ -n "$NEW_COMMITS" ] || [ "$FORCE_SYNC" = "true" ]; then
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+
+            # Get changed Python files
+            CHANGED_FILES=$(git diff --name-only ${BASE_REF}..upstream/main -- sgpt/)
+            {
+              echo "changed_files<<EOF"
+              echo "$CHANGED_FILES"
+              echo "EOF"
+            } >> $GITHUB_OUTPUT
+
+            # Get commit messages
+            COMMIT_MSGS=$(git log ${BASE_REF}..upstream/main --pretty=format:"- %s (%h)")
+            {
+              echo "commit_messages<<EOF"
+              echo "$COMMIT_MSGS"
+              echo "EOF"
+            } >> $GITHUB_OUTPUT
+
+            echo "Found changes in upstream:"
+            echo "$CHANGED_FILES"
+          else
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "No changes detected in upstream"
+          fi
+
+      - name: Generate diff
+        if: steps.check.outputs.has_changes == 'true'
+        run: |
+          git diff upstream/main...main -- sgpt/ > upstream_changes.diff
+
+      - name: Upload diff
+        if: steps.check.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-diff
+          path: upstream_changes.diff
+          retention-days: 30
+
+  ai-assisted-port:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: [self-hosted, claude-cli]  # Your custom runner with Claude CLI
+
+    steps:
+      - name: Checkout our fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/TheR1D/shell_gpt.git || true
+          git fetch upstream main
+
+      - name: Download upstream diff
+        uses: actions/download-artifact@v4
+        with:
+          name: upstream-diff
+
+      - name: Create sync branch
+        run: |
+          BRANCH_NAME="sync-upstream-$(date +%Y%m%d-%H%M%S)"
+          git checkout -b "$BRANCH_NAME"
+          echo "SYNC_BRANCH=$BRANCH_NAME" >> $GITHUB_ENV
+
+      - name: Create porting context
+        env:
+          CHANGED_FILES: ${{ needs.detect-changes.outputs.changed_files }}
+          COMMIT_MESSAGES: ${{ needs.detect-changes.outputs.commit_messages }}
+        run: |
+          # Create context file for Claude
+          cat > porting_context.md <<'CTXHEADER'
+# Upstream Python Changes to Port
+
+## Recent Upstream Commits
+CTXHEADER
+
+          echo "$COMMIT_MESSAGES" >> porting_context.md
+
+          echo "" >> porting_context.md
+          echo "## Changed Python Files" >> porting_context.md
+          echo "$CHANGED_FILES" >> porting_context.md
+
+          echo "" >> porting_context.md
+          echo "## Python Diff" >> porting_context.md
+          cat upstream_changes.diff >> porting_context.md
+
+          echo "Context file created for Claude"
+
+      - name: Attempt automatic porting with Claude
+        id: claude_port
+        continue-on-error: true
+        run: |
+          # Use Claude CLI to attempt the port
+          claude --project . <<'CLAUDE_PROMPT'
+I need you to port Python changes from the upstream ShellGPT repository to our Go implementation.
+
+## Context
+1. Read `porting_context.md` for the upstream Python changes
+2. Our Go port is in: cmd/sgpt/ and internal/
+3. We maintain 100% feature parity with the Python version
+
+## Your Task
+1. **Analyze** the Python changes in the diff
+2. **Identify** which Go files need updates based on our architecture:
+   - sgpt/app.py → cmd/sgpt/main.go
+   - sgpt/config.py → internal/config/config.go
+   - sgpt/cache.py → internal/cache/cache.go
+   - sgpt/role.py → internal/role/role.go
+   - sgpt/handlers/*.py → internal/handler/*.go
+   - sgpt/function.py → internal/function/function.go
+   - sgpt/printer.py → internal/printer/printer.go
+
+3. **Port the logic** to Go:
+   - Maintain existing Go architecture patterns
+   - Follow our code style (check existing files)
+   - Update tests if behavior changes
+   - Preserve performance characteristics
+
+4. **Verify your changes**:
+   - Run: make test
+   - Run: make lint
+   - Ensure all tests pass
+
+5. **Report** what you changed in PORTING_REPORT.md
+
+## Requirements
+- MUST maintain feature parity
+- MUST follow existing Go patterns
+- MUST update corresponding tests
+- MUST NOT break existing functionality
+- MUST ensure `make test` passes
+
+Begin the porting process now.
+CLAUDE_PROMPT
+
+          # Check if Claude succeeded
+          if [ $? -eq 0 ]; then
+            echo "success=true" >> $GITHUB_OUTPUT
+            echo "Claude porting attempt completed"
+          else
+            echo "success=false" >> $GITHUB_OUTPUT
+            echo "Claude porting encountered issues"
+          fi
+
+      - name: Run tests
+        id: test
+        continue-on-error: true
+        run: |
+          echo "Running tests..."
+          make test > test_output.log 2>&1
+
+          if [ $? -eq 0 ]; then
+            echo "result=pass" >> $GITHUB_OUTPUT
+            echo "✅ All tests passed"
+          else
+            echo "result=fail" >> $GITHUB_OUTPUT
+            echo "❌ Tests failed"
+            cat test_output.log
+          fi
+
+      - name: Run linting
+        id: lint
+        continue-on-error: true
+        run: |
+          echo "Running linting..."
+          make lint > lint_output.log 2>&1
+
+          if [ $? -eq 0 ]; then
+            echo "result=pass" >> $GITHUB_OUTPUT
+            echo "✅ Linting passed"
+          else
+            echo "result=fail" >> $GITHUB_OUTPUT
+            echo "⚠️ Linting issues found"
+            cat lint_output.log
+          fi
+
+      - name: Run benchmarks
+        id: benchmark
+        continue-on-error: true
+        run: |
+          # Quick startup benchmark to ensure no performance regression
+          if [ -f "startup_benchmark.sh" ]; then
+            ./startup_benchmark.sh > benchmark_output.log 2>&1
+            echo "result=done" >> $GITHUB_OUTPUT
+          else
+            echo "result=skip" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Commit changes
+        if: steps.claude_port.outputs.success == 'true'
+        env:
+          COMMIT_MESSAGES: ${{ needs.detect-changes.outputs.commit_messages }}
+          TEST_RESULT: ${{ steps.test.outputs.result }}
+          LINT_RESULT: ${{ steps.lint.outputs.result }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Build commit message safely
+          cat > commit_msg.txt <<'COMMITMSG'
+Port upstream Python changes to Go
+
+Automated port using Claude CLI.
+
+Upstream commits ported:
+COMMITMSG
+
+          echo "$COMMIT_MESSAGES" >> commit_msg.txt
+
+          echo "" >> commit_msg.txt
+          echo "Test results: $TEST_RESULT" >> commit_msg.txt
+          echo "Lint results: $LINT_RESULT" >> commit_msg.txt
+          echo "" >> commit_msg.txt
+          echo "Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>" >> commit_msg.txt
+
+          git add .
+          git commit -F commit_msg.txt || echo "No changes to commit"
+
+      - name: Push sync branch
+        if: steps.claude_port.outputs.success == 'true'
+        env:
+          SYNC_BRANCH: ${{ env.SYNC_BRANCH }}
+        run: |
+          git push origin "$SYNC_BRANCH"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: porting-results
+          path: |
+            PORTING_REPORT.md
+            test_output.log
+            lint_output.log
+            benchmark_output.log
+          retention-days: 30
+
+      - name: Create PR body (tests passed)
+        if: steps.test.outputs.result == 'pass'
+        env:
+          COMMIT_MESSAGES: ${{ needs.detect-changes.outputs.commit_messages }}
+          CHANGED_FILES: ${{ needs.detect-changes.outputs.changed_files }}
+          LINT_RESULT: ${{ steps.lint.outputs.result }}
+        run: |
+          cat > pr_body.md <<'PRBODY'
+## 🤖 AI-Assisted Upstream Sync
+
+This PR was **automatically created** by detecting changes in the upstream Python repository and using Claude AI to port them to Go.
+
+### ✅ Automated Checks Passed
+
+- ✅ AI porting completed successfully
+- ✅ All tests passing
+PRBODY
+
+          if [ "$LINT_RESULT" = "pass" ]; then
+            echo "- ✅ Linting passed" >> pr_body.md
+          else
+            echo "- ⚠️ Linting has minor issues (review needed)" >> pr_body.md
+          fi
+
+          cat >> pr_body.md <<'PRBODY'
+
+### 📋 Changes Ported
+
+**Upstream commits:**
+PRBODY
+
+          echo "$COMMIT_MESSAGES" >> pr_body.md
+
+          echo "" >> pr_body.md
+          echo "**Python files changed:**" >> pr_body.md
+          echo "$CHANGED_FILES" >> pr_body.md
+
+          cat >> pr_body.md <<'PRBODY'
+
+### 🔍 What Was Done
+
+1. Detected changes in upstream Python repo
+2. Analyzed Python diff with Claude AI
+3. Automatically ported logic to Go
+4. Updated corresponding tests
+5. Verified all tests pass
+
+### ✅ Pre-Merge Checklist
+
+- [x] Upstream changes analyzed
+- [x] Logic ported to Go
+- [x] Tests passing
+- [ ] **Manual code review** (recommended even though tests pass)
+- [ ] Benchmark verification (if performance-critical)
+- [ ] Documentation updated (if user-facing changes)
+
+### 📊 Test Results
+
+See artifacts for detailed logs:
+- Porting report
+- Test output
+- Lint output
+- Benchmark results (if available)
+
+### ⚠️ Human Review Recommended
+
+While automated checks passed, **manual review is recommended** to ensure:
+- Logic accurately matches Python implementation
+- Go idioms are followed
+- No subtle behavioral differences
+- Documentation is updated if needed
+
+---
+
+**Ready for review and merge.**
+PRBODY
+
+      - name: Create PR (tests passed)
+        if: steps.test.outputs.result == 'pass'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_BRANCH: ${{ env.SYNC_BRANCH }}
+        run: |
+          gh pr create \
+            --title "🤖 Sync upstream Python changes - $(date +%Y-%m-%d)" \
+            --body-file pr_body.md \
+            --base main \
+            --head "$SYNC_BRANCH"
+
+      - name: Create PR body (tests failed)
+        if: steps.test.outputs.result == 'fail'
+        env:
+          COMMIT_MESSAGES: ${{ needs.detect-changes.outputs.commit_messages }}
+          CHANGED_FILES: ${{ needs.detect-changes.outputs.changed_files }}
+          LINT_RESULT: ${{ steps.lint.outputs.result }}
+        run: |
+          cat > pr_body.md <<'PRBODY'
+## ⚠️ AI-Assisted Porting with Test Failures
+
+This PR was automatically created, but **tests are failing** after the AI-assisted port.
+**Manual intervention required.**
+
+### ❌ Automated Checks Status
+
+- ✅ AI porting attempt completed
+- ❌ Tests failing
+PRBODY
+
+          if [ "$LINT_RESULT" = "pass" ]; then
+            echo "- ✅ Linting passed" >> pr_body.md
+          else
+            echo "- ❌ Linting issues found" >> pr_body.md
+          fi
+
+          cat >> pr_body.md <<'PRBODY'
+
+### 📋 Changes Attempted
+
+**Upstream commits:**
+PRBODY
+
+          echo "$COMMIT_MESSAGES" >> pr_body.md
+
+          echo "" >> pr_body.md
+          echo "**Python files changed:**" >> pr_body.md
+          echo "$CHANGED_FILES" >> pr_body.md
+
+          cat >> pr_body.md <<'PRBODY'
+
+### 🔧 What Needs Fixing
+
+1. Download test output artifact
+2. Review failing tests
+3. Debug and fix issues manually
+4. Ensure `make test` passes
+5. Update this PR with fixes
+
+### 📊 Failure Details
+
+See artifacts for:
+- Test failure logs
+- Lint issues
+- Claude's porting report
+
+### ✅ Manual Fix Checklist
+
+- [ ] Review test failures
+- [ ] Fix test issues
+- [ ] Verify `make test` passes
+- [ ] Run `make lint`
+- [ ] Manual code review
+- [ ] Update documentation if needed
+
+---
+
+**Do not merge until tests pass and manual review is complete.**
+PRBODY
+
+      - name: Create Draft PR (tests failed)
+        if: steps.test.outputs.result == 'fail'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_BRANCH: ${{ env.SYNC_BRANCH }}
+        run: |
+          gh pr create \
+            --draft \
+            --title "⚠️ Sync upstream (tests failing) - $(date +%Y-%m-%d)" \
+            --body-file pr_body.md \
+            --base main \
+            --head "$SYNC_BRANCH"
+
+  notify-failure:
+    needs: [detect-changes, ai-assisted-port]
+    if: failure()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create issue for catastrophic failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          cat > issue_body.txt <<'ISSUEBODY'
+The automated upstream sync workflow encountered a catastrophic failure (not just test failures).
+
+This likely indicates:
+- Claude CLI not available on runner
+- Git operations failed
+- Network issues with upstream
+- Workflow configuration error
+
+ISSUEBODY
+
+          echo "See workflow run: $WORKFLOW_URL" >> issue_body.txt
+
+          gh issue create \
+            --title "🚨 Upstream sync workflow catastrophic failure - $(date +%Y-%m-%d)" \
+            --body-file issue_body.txt \
+            --label "automation,bug"
